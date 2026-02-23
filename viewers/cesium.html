@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport"
+        content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no">
+    <title>Hanoi LOD1 - CesiumJS 3D Tiles</title>
+    <script src="https://cesium.com/downloads/cesiumjs/releases/1.104/Build/Cesium/Cesium.js"></script>
+    <link href="https://cesium.com/downloads/cesiumjs/releases/1.104/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            font-family: sans-serif;
+        }
+
+        #cesiumContainer {
+            width: 100%;
+            height: 100%;
+        }
+
+        #ui-controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            padding: 10px;
+            background: rgba(42, 42, 42, 0.8);
+            color: white;
+            border-radius: 5px;
+            width: 300px;
+            pointer-events: auto;
+        }
+
+        .control-group {
+            margin-bottom: 15px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+
+        input[type=range] {
+            width: 100%;
+        }
+
+        button {
+            background: #303336;
+            color: white;
+            border: 1px solid #444;
+            padding: 5px 10px;
+            cursor: pointer;
+            border-radius: 3px;
+            margin-right: 5px;
+        }
+
+        button:hover {
+            background: #48b;
+        }
+
+        button.active {
+            background: #2196F3;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="cesiumContainer"></div>
+    <div id="ui-controls">
+        <h3>Hanoi 3D Controls</h3>
+
+        <div class="control-group">
+            <label>Base Map</label>
+            <select id="baseMapSelect"
+                style="width:100%; padding:5px; background:#303336; color:white; border:1px solid #444; border-radius:3px;">
+                <option value="positron">Clean Light (CartoDB)</option>
+                <option value="dark">Clean Dark (CartoDB)</option>
+                <option value="osm">OpenStreetMap</option>
+                <option value="satellite">Satellite (ArcGIS)</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label>Graphics Quality</label>
+            <select id="qualitySelect"
+                style="width:100%; padding:5px; background:#303336; color:white; border:1px solid #444; border-radius:3px;">
+                <option value="high">High (Best Visuals)</option>
+                <option value="medium" selected>Medium (Balanced)</option>
+                <option value="low">Low (Best Performance)</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label>Visual Effects</label>
+            <button id="btnShadows" class="active">Trace Shadows</button>
+            <button id="btnFaces" class="active">Facades</button> <!-- NEW -->
+            <button id="btnFog">Fog</button>
+        </div>
+
+        <div class="control-group">
+            <label>Simulation Time</label>
+            <input type="range" id="timeSlider" min="0" max="24" step="0.1" value="12">
+            <span id="timeDisplay">12:00</span>
+        </div>
+
+        <div class="control-group">
+            <label>Weather</label>
+            <button id="btnSunny" class="active">Sunny</button>
+            <button id="btnRain">Rain</button>
+            <button id="btnSnow">Snow</button>
+        </div>
+
+        <div class="control-group">
+            <label>Debug</label>
+            <button id="btnDebug">Inspector</button>
+            <button id="btnFPS">Show FPS</button>
+        </div>
+
+        <div style="font-size: 0.8em; color: #ccc;">
+            Hold <strong>Ctrl + Drag</strong> to tilt camera.<br>
+            Right-click to zoom.
+        </div>
+    </div>
+
+    <script>
+        // Imagery Providers
+        const imageryProviders = {
+            positron: new Cesium.UrlTemplateImageryProvider({
+                url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
+                credit: 'Map tiles by CartoDB, under CC BY 3.0. Data by OpenStreetMap, under ODbL.'
+            }),
+            dark: new Cesium.UrlTemplateImageryProvider({
+                url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+                credit: 'Map tiles by CartoDB, under CC BY 3.0. Data by OpenStreetMap, under ODbL.'
+            }),
+            osm: new Cesium.OpenStreetMapImageryProvider({
+                url: 'https://a.tile.openstreetmap.org/'
+            }),
+            satellite: new Cesium.ArcGisMapServerImageryProvider({
+                url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer'
+            })
+        };
+
+        // 1. Initialize Viewer
+        const viewer = new Cesium.Viewer('cesiumContainer', {
+            terrainProvider: undefined,
+            imageryProvider: imageryProviders.positron, // Default to Clean Light (Positron)
+            baseLayerPicker: false,
+            geocoder: false,
+            homeButton: false,
+            infoBox: true,
+            sceneModePicker: false,
+            selectionIndicator: true,
+            timeline: false,
+            animation: false,
+            navigationHelpButton: false,
+            shadows: true, // Init ON (but disabled by default below)
+            contextOptions: {
+                webgl: {
+                    alpha: true,
+                    antialias: true, // MSAA
+                    preserveDrawingBuffer: true
+                }
+            }
+        });
+
+        // Base Map Switcher Logic
+        document.getElementById('baseMapSelect').addEventListener('change', function (e) {
+            const selectedLayer = e.target.value;
+            viewer.imageryLayers.removeAll();
+            viewer.imageryLayers.addImageryProvider(imageryProviders[selectedLayer]);
+        });
+
+
+        // --- SHARED SETTINGS ---
+        viewer.scene.postProcessStages.fxaa.enabled = true;
+        viewer.shadowMap.softShadows = false; // Disable Soft Shadows (Causes noise/artifacts)
+        viewer.shadowMap.darkness = 0.5; // Keep light shadows
+        viewer.scene.shadowMap.normalOffset = true; // Prevent Acnes
+        viewer.shadows = false; // Default: Shadows OFF (Clean Look)
+
+        // --- DYNAMIC QUALITY LOGIC ---
+        function setQuality(level) {
+            if (level === 'high') {
+                viewer.resolutionScale = window.devicePixelRatio;
+                viewer.shadowMap.size = 4096;
+                if (Cesium.FeatureDetection.supportsWebP.initialized) {
+                    viewer.scene.postProcessStages.ambientOcclusion.enabled = true;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.ambientOcclusionOnly = false;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.intensity = 3.0;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.bias = 0.05;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.lengthCap = 0.08;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.stepSize = 2.0;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.blurStepSize = 1.0;
+                }
+            } else if (level === 'medium') {
+                viewer.resolutionScale = 1.0;
+                viewer.shadowMap.size = 2048;
+                if (Cesium.FeatureDetection.supportsWebP.initialized) {
+                    viewer.scene.postProcessStages.ambientOcclusion.enabled = true;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.ambientOcclusionOnly = false;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.intensity = 2.0;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.bias = 0.1;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.lengthCap = 0.03;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.stepSize = 1.0;
+                    viewer.scene.postProcessStages.ambientOcclusion.uniforms.blurStepSize = 1.0;
+                }
+            } else if (level === 'low') {
+                viewer.resolutionScale = 0.5;
+                viewer.shadowMap.size = 1024;
+                if (Cesium.FeatureDetection.supportsWebP.initialized) {
+                    viewer.scene.postProcessStages.ambientOcclusion.enabled = false;
+                }
+            }
+        }
+
+        document.getElementById('qualitySelect').addEventListener('change', function (e) {
+            setQuality(e.target.value);
+        });
+
+        // Initialize with default (Medium)
+        setQuality('medium');
+
+        // 2. Load 3D Tileset
+        const tilesetUrl = '../data/3dtiles/tileset.json';
+
+        async function loadTileset() {
+            try {
+                const tileset = await Cesium.Cesium3DTileset.fromUrl(tilesetUrl, {
+                    maximumScreenSpaceError: 2,
+                    skipLevelOfDetail: true
+                });
+
+                // NO custom shader by default — SSAO handles the AO effect
+                viewer.scene.primitives.add(tileset);
+
+                // FORCE WHITE STYLE (Base Color)
+                tileset.style = new Cesium.Cesium3DTileStyle({
+                    color: "color('white')"
+                });
+
+                viewer.zoomTo(tileset);
+
+                // LIGHTING: BLAST IT (Fix Grey Models)
+                viewer.scene.globe.enableLighting = true;
+                viewer.scene.sun.show = false; // Using custom light
+
+                // Extremely High Intensity Directional Light
+                viewer.scene.light = new Cesium.DirectionalLight({
+                    direction: new Cesium.Cartesian3(0.5, -0.6, -1.0), // High Angle
+                    intensity: 6.0 // Very Bright
+                });
+
+                console.log("Tileset loaded!");
+
+            } catch (error) {
+                console.error(`Error loading tileset: ${error}`);
+            }
+        }
+        loadTileset();
+
+        // 3. Time Control
+        const timeSlider = document.getElementById('timeSlider');
+        const timeDisplay = document.getElementById('timeDisplay');
+
+        timeSlider.addEventListener('input', (e) => {
+            const hour = parseFloat(e.target.value);
+            const date = new Date();
+            date.setHours(Math.floor(hour));
+            date.setMinutes(Math.floor((hour % 1) * 60));
+
+            // Cesium uses JulianDate
+            const julianDate = Cesium.JulianDate.fromDate(date);
+            // Viewer clock
+            viewer.clock.currentTime = julianDate;
+
+            timeDisplay.textContent = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+        });
+
+        // 4. Shadows
+        document.getElementById('btnShadows').addEventListener('click', function (e) {
+            viewer.shadows = !viewer.shadows;
+            e.target.classList.toggle('active');
+        });
+
+        // 5. Weather Effects (Rain/Snow Shaders)
+        let rainStage = null;
+        let snowStage = null;
+
+        function clearWeather() {
+            if (rainStage) {
+                viewer.scene.postProcessStages.remove(rainStage);
+                rainStage = null;
+            }
+            if (snowStage) {
+                viewer.scene.postProcessStages.remove(snowStage);
+                snowStage = null;
+            }
+        }
+
+        // Rain Shader (WebGL 2 / GLSL 3.00 ES Compatible)
+        const rainShader = `
+        uniform sampler2D colorTexture;
+        in vec2 v_textureCoordinates;
+        float hash(float x) { return fract(sin(x * 133.3) * 13.13); }
+        void main(void) {
+            float time = czm_frameNumber / 60.0;
+            vec2 r = v_textureCoordinates * vec2(100.0, 1.0); // Slant
+            float v = r.y + time * 2.0;
+            float intensity = hash(floor(r.x) + floor(v));
+            intensity = smoothstep(0.95, 1.0, intensity);
+            vec4 color = texture(colorTexture, v_textureCoordinates);
+            out_FragColor = mix(color, vec4(0.7,0.8,1.0,1.0), intensity * 0.5);
+        }
+        `;
+
+        // Snow Shader (WebGL 2 / GLSL 3.00 ES Compatible)
+        const snowShader = `
+        uniform sampler2D colorTexture;
+        in vec2 v_textureCoordinates;
+        float hash(float x) { return fract(sin(x * 133.3) * 13.13); }
+        void main(void) {
+            float time = czm_frameNumber / 60.0;
+            vec2 r = v_textureCoordinates * vec2(50.0, 50.0);
+            float v = r.y + time * 0.5;
+            float intensity = hash(floor(r.x) + floor(v));
+            intensity = smoothstep(0.98, 1.0, intensity);
+            vec4 color = texture(colorTexture, v_textureCoordinates);
+            out_FragColor = mix(color, vec4(1.0), intensity * 0.8);
+        }
+        `;
+
+        document.getElementById('btnSunny').addEventListener('click', () => {
+            clearWeather();
+            viewer.scene.fog.enabled = true;
+            document.querySelectorAll('#ui-controls button').forEach(b => b.classList.remove('active'));
+            document.getElementById('btnSunny').classList.add('active');
+        });
+
+        document.getElementById('btnRain').addEventListener('click', () => {
+            clearWeather();
+            rainStage = new Cesium.PostProcessStage({ fragmentShader: rainShader });
+            viewer.scene.postProcessStages.add(rainStage);
+            viewer.scene.fog.enabled = true;
+        });
+
+        document.getElementById('btnSnow').addEventListener('click', () => {
+            clearWeather();
+            snowStage = new Cesium.PostProcessStage({ fragmentShader: snowShader });
+            viewer.scene.postProcessStages.add(snowStage);
+            viewer.scene.fog.enabled = true; // Density
+        });
+
+        document.getElementById('btnFog').addEventListener('click', () => {
+            viewer.scene.fog.enabled = !viewer.scene.fog.enabled;
+        });
+
+        // Debug
+        document.getElementById('btnDebug').addEventListener('click', (e) => {
+            if (!viewer.cesiumInspector) {
+                viewer.extend(Cesium.viewerCesiumInspectorMixin);
+                e.target.classList.add('active');
+            } else {
+                const inspector = document.querySelector('.cesium-viewer-cesiumInspectorContainer');
+                if (inspector.style.display === 'none') {
+                    inspector.style.display = 'block';
+                    e.target.classList.add('active');
+                } else {
+                    inspector.style.display = 'none';
+                    e.target.classList.remove('active');
+                }
+            }
+        });
+
+        document.getElementById('btnFPS').addEventListener('click', (e) => {
+            viewer.scene.debugShowFramesPerSecond = !viewer.scene.debugShowFramesPerSecond;
+            e.target.classList.toggle('active');
+        });
+
+    </script>
+</body>
+
+</html>

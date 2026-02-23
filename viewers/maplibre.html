@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>Hanoi LOD1 Legacy Viewer</title>
+    <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no">
+    <!-- MapLibre GL JS -->
+    <script src="https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.js"></script>
+    <link href="https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.css" rel="stylesheet">
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+        }
+
+        #map {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 100%;
+        }
+
+        #info {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.85);
+            color: white;
+            padding: 14px 16px;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            border-radius: 8px;
+            z-index: 1000;
+            max-width: 320px;
+            backdrop-filter: blur(8px);
+        }
+
+        #info h3 {
+            margin: 0 0 8px 0;
+            font-size: 16px;
+            letter-spacing: 0.5px;
+        }
+
+        #info p {
+            margin: 0 0 10px 0;
+            font-size: 12px;
+            color: #aaa;
+        }
+
+        .legend {
+            margin-top: 10px;
+            font-size: 12px;
+        }
+
+        .color-box {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            margin-right: 5px;
+            border-radius: 2px;
+        }
+
+        .radio-group {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-top: 5px;
+            font-size: 13px;
+        }
+
+        .radio-group label {
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 3px 0;
+        }
+
+        .radio-group label:hover {
+            color: #80d0ff;
+        }
+
+        .section-label {
+            font-weight: bold;
+            font-size: 13px;
+            margin-top: 12px;
+            margin-bottom: 4px;
+            color: #ddd;
+            border-top: 1px solid #444;
+            padding-top: 10px;
+        }
+
+        #loading-indicator {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.85);
+            color: white;
+            padding: 20px 30px;
+            border-radius: 10px;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            font-size: 14px;
+            z-index: 2000;
+            display: none;
+            text-align: center;
+        }
+
+        #loading-indicator .spinner {
+            border: 3px solid rgba(255, 255, 255, 0.3);
+            border-top: 3px solid #fff;
+            border-radius: 50%;
+            width: 24px;
+            height: 24px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 10px;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        #stats {
+            margin-top: 8px;
+            font-size: 11px;
+            color: #999;
+        }
+
+        #basemap-select {
+            width: 100%;
+            padding: 6px 8px;
+            border-radius: 5px;
+            border: 1px solid #555;
+            background: #2a2a2a;
+            color: #eee;
+            font-size: 12px;
+            font-family: inherit;
+            cursor: pointer;
+            margin-top: 4px;
+        }
+
+        #basemap-select:hover {
+            border-color: #80d0ff;
+        }
+
+        #basemap-select option {
+            background: #2a2a2a;
+            color: #eee;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="loading-indicator">
+        <div class="spinner"></div>
+        <div id="loading-text">Loading data...</div>
+    </div>
+
+    <div id="info">
+        <h3>🏙 Hanoi LOD1 Viewer</h3>
+        <p>Building LOD1 data with height-based coloring.</p>
+        <div id="building-details">Hover over a building...</div>
+
+        <div class="legend">
+            <div><span class="color-box" style="background: #2c7bb6"></span>&lt; 9m (Low)</div>
+            <div><span class="color-box" style="background: #abd9e9"></span>9m - 15m (Tube House)</div>
+            <div><span class="color-box" style="background: #fdae61"></span>15m - 30m (Mid)</div>
+            <div><span class="color-box" style="background: #d7191c"></span>&gt; 30m (High Rise)</div>
+        </div>
+
+        <div style="margin-top: 12px;">
+            <label for="opacity-slider">Opacity: <span id="opacity-value">0.9</span></label>
+            <input type="range" id="opacity-slider" min="0" max="1" step="0.1" value="0.9" style="width: 100%;">
+        </div>
+
+        <div style="margin-top: 12px;">
+            <label for="height-slider">Min Height (m):</label>
+            <div style="display: flex; gap: 8px; align-items: center;">
+                <input type="range" id="height-slider" min="0" max="300" step="0.1" value="0" style="flex-grow: 1;">
+                <input type="number" id="height-input" min="0" max="300" step="0.1" value="0"
+                    style="width: 50px; font-size: 12px; padding: 2px;">
+            </div>
+        </div>
+
+
+
+        <div class="section-label">🗺️ Base Map</div>
+        <select id="basemap-select">
+            <option value="carto-dark">CARTO Dark Matter</option>
+            <option value="carto-light">CARTO Positron</option>
+            <option value="carto-voyager">CARTO Voyager</option>
+            <option value="google-satellite">Google Satellite</option>
+            <option value="google-roadmap">Google Roadmap</option>
+            <option value="google-hybrid">Google Hybrid</option>
+            <option value="osm">OpenStreetMap</option>
+        </select>
+
+        <div id="stats"></div>
+    </div>
+
+    <div id="map"></div>
+
+    <script>
+        // ─── Configuration ──────────────────────────────────────
+        const DATA_BASE = '../data/geojson';
+        const GRID_ROWS = 5;
+        const GRID_COLS = 5;
+
+        // Map center
+        const CENTER = [105.822, 21.018];
+
+        // ─── Basemap Styles ─────────────────────────────────────
+        const BASEMAPS = {
+            'carto-dark': 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+            'carto-light': 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+            'carto-voyager': 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json',
+            'google-satellite': {
+                version: 8,
+                name: 'Google Satellite',
+                sources: {
+                    'google-sat': {
+                        type: 'raster',
+                        tiles: ['https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}'],
+                        tileSize: 256,
+                        attribution: '© Google'
+                    }
+                },
+                layers: [{ id: 'google-sat-layer', type: 'raster', source: 'google-sat' }]
+            },
+            'google-roadmap': {
+                version: 8,
+                name: 'Google Roadmap',
+                sources: {
+                    'google-road': {
+                        type: 'raster',
+                        tiles: ['https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}'],
+                        tileSize: 256,
+                        attribution: '© Google'
+                    }
+                },
+                layers: [{ id: 'google-road-layer', type: 'raster', source: 'google-road' }]
+            },
+            'google-hybrid': {
+                version: 8,
+                name: 'Google Hybrid',
+                sources: {
+                    'google-hyb': {
+                        type: 'raster',
+                        tiles: ['https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}'],
+                        tileSize: 256,
+                        attribution: '© Google'
+                    }
+                },
+                layers: [{ id: 'google-hyb-layer', type: 'raster', source: 'google-hyb' }]
+            },
+            'osm': {
+                version: 8,
+                name: 'OpenStreetMap',
+                sources: {
+                    'osm-tiles': {
+                        type: 'raster',
+                        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+                        tileSize: 256,
+                        attribution: '© OpenStreetMap contributors'
+                    }
+                },
+                layers: [{ id: 'osm-layer', type: 'raster', source: 'osm-tiles' }]
+            }
+        };
+
+        // ─── State ──────────────────────────────────────────────
+        let currentGeojsonData = null; // Cache loaded data for basemap switch
+
+        // ─── Map Init ───────────────────────────────────────────
+        const map = new maplibregl.Map({
+            container: 'map',
+            style: BASEMAPS['carto-dark'],
+            center: CENTER,
+            zoom: 12,
+            pitch: 60,
+            bearing: -30,
+            antialias: true
+        });
+
+        // ─── Loading ────────────────────────────────────────────
+        function showLoading(text) {
+            document.getElementById('loading-text').textContent = text || 'Loading data...';
+            document.getElementById('loading-indicator').style.display = 'block';
+        }
+
+        function hideLoading() {
+            document.getElementById('loading-indicator').style.display = 'none';
+        }
+
+        async function loadData() {
+            showLoading('Loading Hanoi Center Area (Full Coverage)...');
+
+            try {
+                const allFeatures = [];
+                const fetchPromises = [];
+
+                for (let r = 0; r < GRID_ROWS; r++) {
+                    for (let c = 0; c < GRID_COLS; c++) {
+                        const url = `${DATA_BASE}/chunk_${r}_${c}.geojson?v=${Date.now()}`;
+                        fetchPromises.push(
+                            fetch(url)
+                                .then(resp => {
+                                    if (!resp.ok) return null;
+                                    return resp.json();
+                                })
+                                .catch(() => null)
+                        );
+                    }
+                }
+
+                const results = await Promise.all(fetchPromises);
+                results.forEach(geojson => {
+                    if (geojson && geojson.features) {
+                        allFeatures.push(...geojson.features);
+                    }
+                });
+
+                const geojson = {
+                    type: 'FeatureCollection',
+                    features: allFeatures
+                };
+
+                currentGeojsonData = geojson; // Cache for basemap switch
+
+                // Add source and layer
+                if (map.getSource('buildings')) {
+                    map.getSource('buildings').setData(geojson);
+                }
+
+                // Update stats
+                document.getElementById('stats').textContent =
+                    `${geojson.features.length.toLocaleString()} buildings loaded`;
+
+                hideLoading();
+            } catch (err) {
+                console.error('Error loading data:', err);
+                hideLoading();
+                document.getElementById('stats').textContent = 'Error loading data';
+            }
+        }
+
+        // ─── Basemap Switch ─────────────────────────────────────
+        function addBuildingsLayer() {
+            if (map.getSource('buildings')) return; // Already added
+
+            map.addSource('buildings', {
+                type: 'geojson',
+                data: currentGeojsonData || { type: 'FeatureCollection', features: [] }
+            });
+
+            map.addLayer({
+                id: 'buildings-3d',
+                type: 'fill-extrusion',
+                source: 'buildings',
+                paint: {
+                    'fill-extrusion-color': [
+                        'interpolate',
+                        ['linear'],
+                        ['get', 'height'],
+                        0, '#2c7bb6',
+                        9, '#abd9e9',
+                        20, '#fdae61',
+                        50, '#d7191c'
+                    ],
+                    'fill-extrusion-height': ['get', 'height'],
+                    'fill-extrusion-base': ['coalesce', ['get', 'min_height'], 0],
+                    'fill-extrusion-opacity': parseFloat(document.getElementById('opacity-slider').value)
+                }
+            });
+        }
+
+        document.getElementById('basemap-select').addEventListener('change', function (e) {
+            const style = BASEMAPS[e.target.value];
+            map.setStyle(style);
+        });
+
+        map.on('style.load', function () {
+            // Re-add buildings layer after basemap change
+            addBuildingsLayer();
+        });
+
+        // ─── Opacity Slider ─────────────────────────────────────
+        document.getElementById('opacity-slider').addEventListener('input', function (e) {
+            const opacity = parseFloat(e.target.value);
+            document.getElementById('opacity-value').textContent = opacity;
+            if (map.getLayer('buildings-3d')) {
+                map.setPaintProperty('buildings-3d', 'fill-extrusion-opacity', opacity);
+            }
+        });
+
+        // ─── Height Filter Slider ───────────────────────────────
+        const heightSlider = document.getElementById('height-slider');
+        const heightInput = document.getElementById('height-input');
+
+        function updateHeightFilter(val) {
+            const minHeight = parseFloat(val);
+            if (map.getLayer('buildings-3d')) {
+                map.setFilter('buildings-3d', ['>=', ['coalesce', ['get', 'height'], 0], minHeight]);
+            }
+        }
+
+        heightSlider.addEventListener('input', function (e) {
+            heightInput.value = e.target.value;
+            updateHeightFilter(e.target.value);
+        });
+
+        heightInput.addEventListener('input', function (e) {
+            heightSlider.value = e.target.value;
+            updateHeightFilter(e.target.value);
+        });
+
+
+
+        // ─── Map Load ───────────────────────────────────────────
+        map.on('load', function () {
+
+            // Add buildings layer
+            addBuildingsLayer();
+
+            // Popup
+            const popup = new maplibregl.Popup({
+                closeButton: true,
+                closeOnClick: true
+            });
+
+            map.on('mouseenter', 'buildings-3d', () => {
+                map.getCanvas().style.cursor = 'pointer';
+            });
+
+            map.on('mouseleave', 'buildings-3d', () => {
+                map.getCanvas().style.cursor = '';
+            });
+
+            map.on('click', 'buildings-3d', function (e) {
+                const props = e.features[0].properties;
+                const height = props.height ? parseFloat(props.height).toFixed(1) : 'N/A';
+                const levels = props.levels || 'N/A';
+                const type = props.building || 'Generic';
+                const name = props.name || 'Unnamed';
+                const osmid = props.osmid || 'N/A';
+                const lat = e.lngLat.lat.toFixed(6);
+                const lng = e.lngLat.lng.toFixed(6);
+
+                const html = `
+                    <strong>${name}</strong><br>
+                    ID: ${osmid}<br>
+                    Type: ${type}<br>
+                    Height: ${height}m<br>
+                    Levels: ~${levels}<br>
+                    Loc: ${lat}, ${lng}
+                `;
+
+                popup.setLngLat(e.lngLat).setHTML(html).addTo(map);
+                document.getElementById('building-details').innerHTML = html;
+            });
+
+            // Load initial data
+            loadData();
+        });
+    </script>
+</body>
+
+</html>
