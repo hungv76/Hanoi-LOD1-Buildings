@@ -1,0 +1,30 @@
+{
+  "type": "FeatureCollection",
+  "name": "hanoi_center_area",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "urn:ogc:def:crs:OGC:1.3:CRS84"
+    }
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Hanoi center area bbox derived from current dataset"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [105.7026965851752, 20.90446625083963],
+            [105.9419466, 20.90446625083963],
+            [105.9419466, 21.12980510239593],
+            [105.7026965851752, 21.12980510239593],
+            [105.7026965851752, 20.90446625083963]
+          ]
+        ]
+      }
+    }
+  ]
+}

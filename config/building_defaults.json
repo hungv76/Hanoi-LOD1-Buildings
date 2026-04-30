@@ -1,0 +1,15 @@
+{
+  "yes": 4,
+  "apartments": 5,
+  "school": 3,
+  "commercial": 4,
+  "retail": 4,
+  "university": 5,
+  "office": 5,
+  "hotel": 6,
+  "hospital": 5,
+  "dormitory": 5,
+  "kindergarten": 3,
+  "museum": 4,
+  "stadium": 4
+}

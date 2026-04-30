@@ -21,6 +21,9 @@ venv.bak/
 .vscode/
 .idea/
 
+# Local extraction caches
+cache/
+
 # Note: The data folder is intentionally NOT ignored because 
 # the purpose of this repository is to publish the data.
 # However, if using GitHub, consider Git LFS for large files in data/
