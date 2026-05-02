@@ -1,0 +1,1 @@
+data/legacy_viewer_data/full_coverage/full_coverage_merged.geojson filter=lfs diff=lfs merge=lfs -text
