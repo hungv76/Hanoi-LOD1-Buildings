@@ -1,499 +1,421 @@
-"""
-Generate LOD1 building data for the Hanoi center area.
-Splits the area into a 5x5 grid, processes each cell independently,
-and saves chunked GeoJSON outputs for 3 data source types.
+"""Generate Hanoi LOD1 chunks with Overture footprints and GBA height enrichment.
 
-Usage: python3 generate_legacy_data.py
+Output geometries always come from OSM or Overture. Global Building Atlas (GBA)
+is used only as a private reference layer for the ``height`` attribute.
 """
 
-import geopandas as gpd
-import os
-import osmnx as ox
-import pandas as pd
 import json
-import numpy as np
-import pyarrow.parquet as pq
-import warnings
+import os
 import time
 import traceback
+import warnings
+
+import geopandas as gpd
+import numpy as np
+import osmnx as ox
+import pandas as pd
+import pyarrow.parquet as pq
 from shapely.geometry import box, shape
 
-warnings.filterwarnings('ignore', category=UserWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
 
-# Configuration
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 INPUT_BOUNDARY = os.path.join(SCRIPT_DIR, "../data/inputs/hanoi_center_area.geojson")
-FALLBACK_PARQUET = os.path.join(SCRIPT_DIR, "../data/inputs/overture_buildings.parquet")
+OVERTURE_PARQUET = os.path.join(SCRIPT_DIR, "../data/inputs/overture_buildings.parquet")
+GBA_HEIGHT_PARQUET = os.path.join(
+    SCRIPT_DIR, "../data/inputs/gba_hanoi_height_reference.parquet"
+)
 DEFAULTS_FILE = os.path.join(SCRIPT_DIR, "../config/building_defaults.json")
-OUTPUT_BASE = os.path.join(SCRIPT_DIR, "../data/legacy_viewer_data")
+OUTPUT_BASE = os.environ.get(
+    "LOD1_OUTPUT_BASE", os.path.join(SCRIPT_DIR, "../data/legacy_viewer_data")
+)
 
 GRID_ROWS = 5
 GRID_COLS = 5
-LEVEL_HEIGHT = 3.3  # Meters per level
-EXPORT_COLS = ['geometry', 'osmid', 'height', 'min_height', 'levels', 'building', 'name']
+LEVEL_HEIGHT = 3.3
+METRIC_CRS = "EPSG:32648"
+MIN_HEIGHT_METERS = 2.0
+MAX_HEIGHT_METERS = 120.0
+MIN_TARGET_COVERAGE = 0.35
+MIN_IOU = 0.15
+AMBIGUITY_SCORE_DELTA = 0.05
+FORCE_REGENERATE = os.environ.get("FORCE_REGENERATE", "").lower() in {"1", "true", "yes"}
+EXPORT_COLS = [
+    "geometry", "osmid", "height", "min_height", "levels", "building", "name", "height_source"
+]
 
 
 def load_defaults(filepath):
     try:
-        with open(filepath, 'r') as f:
-            return json.load(f)
+        with open(filepath, "r") as file:
+            return json.load(file)
     except FileNotFoundError:
         print(f"Warning: {filepath} not found. Using hardcoded defaults.")
         return {"yes": 4, "apartments": 5, "school": 3}
 
 
-def clean_tags(df):
-    """Parse height, min_height, building:levels, building:min_level."""
-    for col in ['height', 'min_height', 'building:levels', 'building:min_level']:
-        if col not in df.columns:
-            df[col] = None
-
-    def parse_float(x):
-        if pd.isna(x):
-            return None
-        if isinstance(x, (int, float)):
-            return float(x)
-        clean = ''.join(c for c in str(x) if c.isdigit() or c == '.')
-        try:
-            return float(clean)
-        except ValueError:
-            return None
-
-    df['clean_height'] = df['height'].apply(parse_float)
-    df['clean_min_height'] = df['min_height'].apply(parse_float)
-    df['clean_levels'] = df['building:levels'].apply(parse_float)
-    df['clean_min_level'] = df['building:min_level'].apply(parse_float)
-    return df
+def selected_cells():
+    """Optionally restrict a smoke run with ``LOD1_CELLS=row,column;...``."""
+    raw_value = os.environ.get("LOD1_CELLS", "").strip()
+    if not raw_value:
+        return None
+    try:
+        return {tuple(int(value) for value in cell.split(",")) for cell in raw_value.split(";")}
+    except ValueError as error:
+        raise ValueError("LOD1_CELLS must look like '0,0;2,3'.") from error
 
 
-def derive_fallback_height(gdf):
-    """Normalize fallback-source height fields into a numeric `height` column."""
+def parse_float(value):
+    if pd.isna(value):
+        return np.nan
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = "".join(char for char in str(value) if char.isdigit() or char == ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return np.nan
+
+
+def clean_osm_tags(gdf):
+    """Normalize OSM height tags without assigning any inferred value."""
     gdf = gdf.copy()
+    for column in ["height", "min_height", "building:levels", "building:min_level"]:
+        if column not in gdf.columns:
+            gdf[column] = None
 
-    if 'height' in gdf.columns:
-        gdf['height'] = pd.to_numeric(gdf['height'], errors='coerce')
-    else:
-        gdf['height'] = np.nan
-
-    if 'num_floors' in gdf.columns:
-        floors = pd.to_numeric(gdf['num_floors'], errors='coerce')
-        gdf['height'] = gdf['height'].fillna(floors * LEVEL_HEIGHT)
-
-    if 'roof_height' in gdf.columns:
-        roof_height = pd.to_numeric(gdf['roof_height'], errors='coerce')
-        gdf['height'] = gdf['height'].fillna(roof_height)
-
+    gdf["clean_height"] = gdf["height"].apply(parse_float)
+    gdf["clean_min_height"] = gdf["min_height"].apply(parse_float)
+    gdf["clean_levels"] = gdf["building:levels"].apply(parse_float)
+    gdf["clean_min_level"] = gdf["building:min_level"].apply(parse_float)
     return gdf
 
 
-def impute_heights(df, defaults, use_fallback_height=True, fallback_gdf=None):
-    """Impute missing heights using tags, type defaults, fallback enrichment, and defaults."""
-    df['final_height'] = pd.to_numeric(df['clean_height'], errors='coerce')
-    df['final_min_height'] = pd.to_numeric(df['clean_min_height'], errors='coerce').fillna(0)
-
-    mask_levels = df['final_height'].isna() & df['clean_levels'].notna()
-    df.loc[mask_levels, 'final_height'] = df.loc[mask_levels, 'clean_levels'] * LEVEL_HEIGHT
-
-    mask_min_levels = df['clean_min_height'].isna() & df['clean_min_level'].notna()
-    df.loc[mask_min_levels, 'final_min_height'] = df.loc[mask_min_levels, 'clean_min_level'] * LEVEL_HEIGHT
-
-    missing_mask = df['final_height'].isna()
-    print(f"  Features with explicit height: {(~missing_mask).sum()} / {len(df)}")
-    if not missing_mask.any():
-        return df
-
-    for b_type, default_levels in defaults.items():
-        if b_type == 'yes':
-            continue
-        type_mask = missing_mask & (df['building'] == b_type)
-        if type_mask.any():
-            df.loc[type_mask, 'final_height'] = default_levels * LEVEL_HEIGHT
-
-    if use_fallback_height and fallback_gdf is not None and not fallback_gdf.empty:
-        try:
-            gdf_fallback = derive_fallback_height(fallback_gdf)
-            if gdf_fallback.crs != df.crs:
-                gdf_fallback = gdf_fallback.to_crs(df.crs)
-
-            df_centroids = df.copy()
-            df_centroids['geometry'] = df_centroids.geometry.centroid
-
-            gdf_fallback = gdf_fallback[['geometry', 'height']].rename(
-                columns={'height': 'fallback_height'}
-            )
-            joined = gpd.sjoin(df_centroids, gdf_fallback, how='left', predicate='within')
-
-            matches = joined['fallback_height'].notna().sum()
-            print(f"  Fallback height matches: {matches}")
-
-            df['fallback_height'] = joined['fallback_height'].values[:len(df)]
-            df.loc[df['fallback_height'] < 2, 'fallback_height'] = np.nan
-
-            if 'building:part' not in df.columns:
-                df['building:part'] = None
-            is_part = df['building:part'].notna() & (df['building:part'] != 'no')
-            if 'has_parts' not in df.columns:
-                df['has_parts'] = False
-            has_parts = df['has_parts'] == True
-            fallback_eligible = (~is_part) & (~has_parts)
-
-            filtered_fallback = df['fallback_height'].where(fallback_eligible)
-            start_missing = df['final_height'].isna().sum()
-            df['final_height'] = df['final_height'].fillna(filtered_fallback)
-            end_missing = df['final_height'].isna().sum()
-            print(f"  Filled {start_missing - end_missing} heights via fallback source.")
-        except Exception as e:
-            print(f"  Fallback height enrichment error: {e}")
-
-    df['final_height'] = pd.to_numeric(df['final_height'], errors='coerce')
-    df['final_min_height'] = pd.to_numeric(df['final_min_height'], errors='coerce').fillna(0)
-
-    missing_mask = df['final_height'].isna()
-    df.loc[missing_mask, 'final_height'] = defaults.get('yes', 4) * LEVEL_HEIGHT
-
-    generic_mask = (df['building'] == 'yes') | (df['building'].isna())
-    explicit_mask = df['clean_height'].notna() | df['clean_levels'].notna()
-    target_variance_mask = generic_mask & (~explicit_mask)
-    if target_variance_mask.any():
-        noise = np.random.normal(0, LEVEL_HEIGHT * 0.5, size=target_variance_mask.sum())
-        new_heights = df.loc[target_variance_mask, 'final_height'] + noise
-        df.loc[target_variance_mask, 'final_height'] = new_heights.clip(lower=LEVEL_HEIGHT)
-
-    return df
+def derive_overture_height(gdf):
+    """Return Overture heights, preferring explicit height over floor estimates."""
+    gdf = gdf.copy()
+    gdf["reference_height"] = pd.to_numeric(gdf.get("height"), errors="coerce")
+    if "num_floors" in gdf.columns:
+        floors = pd.to_numeric(gdf["num_floors"], errors="coerce")
+        gdf["reference_height"] = gdf["reference_height"].fillna(floors * LEVEL_HEIGHT)
+    if "roof_height" in gdf.columns:
+        roof_height = pd.to_numeric(gdf["roof_height"], errors="coerce")
+        gdf["reference_height"] = gdf["reference_height"].fillna(roof_height)
+    return gdf
 
 
-def fetch_osm_data(cell_polygon):
-    """Fetch OSM buildings and parts for a cell polygon."""
-    print("  Fetching OSM buildings...")
-    try:
-        gdf_buildings = ox.features_from_polygon(cell_polygon, tags={'building': True})
-        gdf_buildings = gdf_buildings.reset_index()
-        if 'osmid' not in gdf_buildings.columns:
-            if 'id' in gdf_buildings.columns:
-                gdf_buildings = gdf_buildings.rename(columns={'id': 'osmid'})
-            elif 'index' in gdf_buildings.columns:
-                gdf_buildings = gdf_buildings.rename(columns={'index': 'osmid'})
-        gdf_buildings = gdf_buildings[gdf_buildings.geometry.type.isin(['Polygon', 'MultiPolygon'])]
-        print(f"  Fetched {len(gdf_buildings)} buildings.")
-    except Exception as e:
-        print(f"  Error fetching buildings: {e}")
-        return None
-
-    print("  Fetching OSM building parts...")
-    try:
-        gdf_parts = ox.features_from_polygon(cell_polygon, tags={'building:part': True})
-        gdf_parts = gdf_parts.reset_index()
-        gdf_parts = gdf_parts[gdf_parts.geometry.type.isin(['Polygon', 'MultiPolygon'])]
-        print(f"  Fetched {len(gdf_parts)} parts.")
-    except Exception as e:
-        print(f"  No parts found: {e}")
-        gdf_parts = gpd.GeoDataFrame()
-
-    cols = ['geometry', 'osmid', 'building', 'height', 'min_height',
-            'building:levels', 'building:min_level', 'name', 'building:part']
-
-    if not gdf_parts.empty:
-        print("  Identifying buildings with parts...")
-        parts_center = gdf_parts.copy()
-        parts_center.geometry = parts_center.geometry.centroid
-
-        try:
-            buildings_with_parts = gpd.sjoin(
-                gdf_buildings, parts_center,
-                predicate='contains', how='inner',
-                lsuffix='left', rsuffix='right'
-            )
-            if 'osmid_left' in buildings_with_parts.columns:
-                ids_with_parts = buildings_with_parts['osmid_left'].unique()
-            elif 'osmid' in buildings_with_parts.columns:
-                ids_with_parts = buildings_with_parts['osmid'].unique()
-            else:
-                ids_with_parts = []
-        except Exception:
-            ids_with_parts = []
-
-        gdf_buildings['has_parts'] = gdf_buildings['osmid'].isin(ids_with_parts)
-        gdf_parts['has_parts'] = False
-
-        for df_item in [gdf_buildings, gdf_parts]:
-            for col in cols:
-                if col not in df_item.columns:
-                    df_item[col] = None
-
-        final_cols = cols + ['has_parts']
-        gdf_combined = pd.concat(
-            [gdf_buildings[final_cols], gdf_parts[final_cols]],
-            ignore_index=True
-        )
-    else:
-        gdf_combined = gdf_buildings
-        gdf_combined['building:part'] = None
-        gdf_combined['has_parts'] = False
-
-    return gdf_combined
-
-
-def generate_output_gdf(gdf, defaults, use_fallback_height, fallback_gdf=None):
-    """Process and clean a GeoDataFrame for export."""
-    gdf = clean_tags(gdf)
-    gdf = impute_heights(
-        gdf,
-        defaults,
-        use_fallback_height=use_fallback_height,
-        fallback_gdf=fallback_gdf
-    )
-
-    gdf['final_height'] = pd.to_numeric(gdf['final_height'], errors='coerce').fillna(LEVEL_HEIGHT * 4)
-    gdf['final_min_height'] = pd.to_numeric(gdf['final_min_height'], errors='coerce').fillna(0)
-    gdf['levels'] = (gdf['final_height'] / LEVEL_HEIGHT).round().astype(int)
-
-    rename_map = {}
-    if 'height' in gdf.columns:
-        rename_map['height'] = 'original_height_tag'
-    if 'min_height' in gdf.columns:
-        rename_map['min_height'] = 'original_min_height_tag'
-    if rename_map:
-        gdf = gdf.rename(columns=rename_map)
-
-    gdf = gdf.rename(columns={'final_height': 'height', 'final_min_height': 'min_height'})
-
-    for col in EXPORT_COLS:
-        if col not in gdf.columns:
-            gdf[col] = None
-
+def ensure_export_columns(gdf):
+    for column in EXPORT_COLS:
+        if column not in gdf.columns:
+            gdf[column] = None
     return gdf[EXPORT_COLS]
 
 
-def merge_fallback_gap(gdf_osm, fallback_gdf):
-    """Find fallback-source buildings not in OSM and merge them."""
-    if fallback_gdf is None or fallback_gdf.empty:
-        return gdf_osm
+def match_reference_heights(target_gdf, reference_gdf):
+    """Match each target to one unambiguous overlapping reference footprint.
 
+    The score prioritizes how much of the target footprint is covered, then IoU.
+    GBA geometry is intentionally discarded after this attribute-only operation.
+    """
+    matched = pd.Series(np.nan, index=target_gdf.index, dtype="float64")
+    if target_gdf.empty or reference_gdf is None or reference_gdf.empty:
+        return matched
+
+    reference = reference_gdf[["geometry", "reference_height"]].copy()
+    reference["reference_height"] = pd.to_numeric(reference["reference_height"], errors="coerce")
+    reference = reference[
+        reference["reference_height"].between(MIN_HEIGHT_METERS, MAX_HEIGHT_METERS)
+        & reference.geometry.notna()
+        & ~reference.geometry.is_empty
+    ]
+    if reference.empty:
+        return matched
+
+    targets_metric = target_gdf[["geometry"]].to_crs(METRIC_CRS)
+    reference_metric = reference.to_crs(METRIC_CRS).reset_index(drop=True)
+    spatial_index = reference_metric.sindex
+
+    for target_index, target_geometry in targets_metric.geometry.items():
+        if target_geometry is None or target_geometry.is_empty or target_geometry.area <= 0:
+            continue
+        candidate_positions = list(spatial_index.query(target_geometry, predicate="intersects"))
+        candidates = []
+        for position in candidate_positions:
+            reference_geometry = reference_metric.geometry.iloc[position]
+            intersection_area = target_geometry.intersection(reference_geometry).area
+            if intersection_area <= 0:
+                continue
+            target_coverage = intersection_area / target_geometry.area
+            union_area = target_geometry.area + reference_geometry.area - intersection_area
+            iou = intersection_area / union_area if union_area else 0
+            contains_centroid = reference_geometry.covers(target_geometry.centroid)
+            if not (
+                target_coverage >= MIN_TARGET_COVERAGE
+                or iou >= MIN_IOU
+                or (contains_centroid and target_coverage >= 0.25)
+            ):
+                continue
+            score = target_coverage * 0.7 + iou * 0.3
+            candidates.append((score, position))
+
+        if not candidates:
+            continue
+        candidates.sort(reverse=True)
+        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < AMBIGUITY_SCORE_DELTA:
+            continue
+        matched.at[target_index] = reference_metric["reference_height"].iloc[candidates[0][1]]
+    return matched
+
+
+def fill_from_reference(gdf, reference_gdf, source):
+    """Fill only safe unresolved heights; never change target geometry."""
+    missing = gdf["final_height"].isna()
+    part_values = gdf.get("building:part", pd.Series(None, index=gdf.index))
+    is_part = part_values.notna() & part_values.ne("no")
+    has_parts = gdf.get("has_parts", pd.Series(False, index=gdf.index)).fillna(False).astype(bool)
+    eligible = missing & ~is_part & ~has_parts
+    if not eligible.any() or reference_gdf is None or reference_gdf.empty:
+        return 0
+    values = match_reference_heights(gdf.loc[eligible], reference_gdf)
+    values = values.reindex(gdf.index)
+    fill_mask = missing & values.notna()
+    gdf.loc[fill_mask, "final_height"] = values.loc[fill_mask]
+    gdf.loc[fill_mask, "height_source"] = source
+    return int(fill_mask.sum())
+
+
+def impute_heights(gdf, defaults, overture_height_gdf=None, gba_height_gdf=None):
+    """Apply height sources in reliability order, with no random perturbation."""
+    gdf = clean_osm_tags(gdf)
+    gdf["final_height"] = pd.to_numeric(gdf["clean_height"], errors="coerce")
+    gdf["final_min_height"] = pd.to_numeric(gdf["clean_min_height"], errors="coerce").fillna(0)
+    gdf["height_source"] = pd.NA
+    gdf.loc[gdf["final_height"].notna(), "height_source"] = "osm_height"
+
+    level_mask = gdf["final_height"].isna() & gdf["clean_levels"].notna()
+    gdf.loc[level_mask, "final_height"] = gdf.loc[level_mask, "clean_levels"] * LEVEL_HEIGHT
+    gdf.loc[level_mask, "height_source"] = "osm_levels"
+    min_level_mask = gdf["clean_min_height"].isna() & gdf["clean_min_level"].notna()
+    gdf.loc[min_level_mask, "final_min_height"] = (
+        gdf.loc[min_level_mask, "clean_min_level"] * LEVEL_HEIGHT
+    )
+
+    print(f"  OSM explicit height/levels: {gdf['final_height'].notna().sum()} / {len(gdf)}")
+    print(f"  Filled {fill_from_reference(gdf, overture_height_gdf, 'overture')} heights from Overture.")
+    print(f"  Filled {fill_from_reference(gdf, gba_height_gdf, 'gba')} heights from GBA.")
+
+    missing = gdf["final_height"].isna()
+    for building_type, default_levels in defaults.items():
+        if building_type == "yes":
+            continue
+        type_mask = missing & (gdf.get("building") == building_type)
+        gdf.loc[type_mask, "final_height"] = default_levels * LEVEL_HEIGHT
+        gdf.loc[type_mask, "height_source"] = "default_type"
+    missing = gdf["final_height"].isna()
+    gdf.loc[missing, "final_height"] = defaults.get("yes", 4) * LEVEL_HEIGHT
+    gdf.loc[missing, "height_source"] = "default_generic"
+    return gdf
+
+
+def fetch_osm_data(cell_polygon):
+    """Fetch OSM buildings and building parts for one grid cell."""
+    print("  Fetching OSM buildings...")
     try:
-        gdf_fallback = derive_fallback_height(fallback_gdf)
-        if gdf_fallback.crs != gdf_osm.crs:
-            gdf_fallback = gdf_fallback.to_crs(gdf_osm.crs)
+        buildings = ox.features_from_polygon(cell_polygon, tags={"building": True}).reset_index()
+        buildings = buildings[buildings.geometry.type.isin(["Polygon", "MultiPolygon"])]
+    except Exception as error:
+        print(f"  Error fetching buildings: {error}")
+        return None
 
-        osm_proj = gdf_osm.to_crs("EPSG:32648")
-        fallback_proj = gdf_fallback.to_crs("EPSG:32648")
+    if "osmid" not in buildings.columns:
+        for candidate in ["id", "index"]:
+            if candidate in buildings.columns:
+                buildings = buildings.rename(columns={candidate: "osmid"})
+                break
+    if "osmid" not in buildings.columns:
+        buildings["osmid"] = [f"osm_{index}" for index in buildings.index]
 
-        joined = gpd.sjoin(fallback_proj, osm_proj, how='left', predicate='intersects')
-        missing_indices = joined[joined.index_right.isna()].index.unique()
-        gdf_missing = gdf_fallback.loc[gdf_fallback.index.isin(missing_indices)].copy()
+    print("  Fetching OSM building parts...")
+    try:
+        parts = ox.features_from_polygon(cell_polygon, tags={"building:part": True}).reset_index()
+        parts = parts[parts.geometry.type.isin(["Polygon", "MultiPolygon"])]
+    except Exception as error:
+        print(f"  No parts found: {error}")
+        parts = gpd.GeoDataFrame(geometry=[], crs=buildings.crs)
 
-        count = len(gdf_missing)
-        print(f"  Fallback gap: {count} buildings not in OSM.")
+    columns = [
+        "geometry", "osmid", "building", "height", "min_height",
+        "building:levels", "building:min_level", "name", "building:part",
+    ]
+    if parts.empty:
+        buildings["building:part"] = None
+        buildings["has_parts"] = False
+        return buildings
 
-        if count == 0:
-            return gdf_osm
+    parts_centroid = parts.copy()
+    parts_centroid.geometry = parts_centroid.geometry.centroid
+    try:
+        containing_buildings = gpd.sjoin(buildings, parts_centroid, predicate="contains", how="inner")
+        parent_ids = containing_buildings["osmid_left"].unique()
+    except Exception:
+        parent_ids = []
+    buildings["has_parts"] = buildings["osmid"].isin(parent_ids)
+    parts["has_parts"] = False
+    for item in [buildings, parts]:
+        for column in columns:
+            if column not in item.columns:
+                item[column] = None
+    return gpd.GeoDataFrame(
+        pd.concat([buildings[columns + ["has_parts"]], parts[columns + ["has_parts"]]], ignore_index=True),
+        crs=buildings.crs,
+    )
 
-        gdf_missing['osmid'] = ['overture_' + str(x) for x in range(len(gdf_missing))]
-        gdf_missing['building'] = 'yes'
-        gdf_missing['name'] = None
-        gdf_missing['min_height'] = 0
-        gdf_missing['height'] = pd.to_numeric(gdf_missing['height'], errors='coerce').fillna(LEVEL_HEIGHT * 4)
-        gdf_missing['levels'] = (gdf_missing['height'] / LEVEL_HEIGHT).round().astype(int)
 
-        for col in EXPORT_COLS:
-            if col not in gdf_missing.columns:
-                gdf_missing[col] = None
+def load_parquet_bbox(path, minx, miny, maxx, maxy):
+    if not os.path.exists(path):
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    filtered = []
+    parquet_file = pq.ParquetFile(path)
+    for batch in parquet_file.iter_batches(batch_size=50000):
+        frame = batch.to_pandas()
+        if "geometry" not in frame.columns or frame.empty:
+            continue
+        geometry = frame["geometry"]
+        if isinstance(geometry.iloc[0], bytes):
+            geo_series = gpd.GeoSeries.from_wkb(geometry)
+        else:
+            geo_series = gpd.GeoSeries.from_wkt(geometry)
+        batch_gdf = gpd.GeoDataFrame(frame, geometry=geo_series, crs="EPSG:4326")
+        clipped = batch_gdf.cx[minx:maxx, miny:maxy]
+        if not clipped.empty:
+            filtered.append(clipped)
+    if not filtered:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    return gpd.GeoDataFrame(pd.concat(filtered, ignore_index=True), crs="EPSG:4326")
 
-        return pd.concat([gdf_osm, gdf_missing[EXPORT_COLS]], ignore_index=True)
-    except Exception as e:
-        print(f"  Fallback gap merge error: {e}")
-        return gdf_osm
+
+def load_overture_buildings(minx, miny, maxx, maxy):
+    result = load_parquet_bbox(OVERTURE_PARQUET, minx, miny, maxx, maxy)
+    if result.empty:
+        print(f"Warning: Overture parquet not found or has no data: {OVERTURE_PARQUET}")
+        return result
+    return derive_overture_height(result)
+
+
+def load_gba_height_reference(minx, miny, maxx, maxy):
+    result = load_parquet_bbox(GBA_HEIGHT_PARQUET, minx, miny, maxx, maxy)
+    if result.empty:
+        print(
+            "Warning: GBA height cache is unavailable. Run "
+            "scripts/fetch_gba_height_data.py before regenerating outputs."
+        )
+        return result
+    if "gba_height" not in result.columns:
+        raise ValueError(f"GBA cache is missing gba_height: {GBA_HEIGHT_PARQUET}")
+    result = result[["geometry", "gba_height"]].rename(columns={"gba_height": "reference_height"})
+    return result
+
+
+def export_osm_features(gdf, defaults, overture_height_gdf, gba_height_gdf):
+    enriched = impute_heights(gdf, defaults, overture_height_gdf, gba_height_gdf)
+    enriched["levels"] = (enriched["final_height"] / LEVEL_HEIGHT).round().astype(int)
+    enriched = enriched.drop(columns=["height", "min_height"], errors="ignore")
+    rename_map = {"final_height": "height", "final_min_height": "min_height"}
+    return ensure_export_columns(enriched.rename(columns=rename_map))
+
+
+def prepare_overture_features(gdf, defaults, gba_height_gdf):
+    """Make export features from Overture geometry while using GBA only for attributes."""
+    features = derive_overture_height(gdf)
+    features["final_height"] = features["reference_height"]
+    features["height_source"] = np.where(features["final_height"].notna(), "overture", pd.NA)
+    features["min_height"] = 0
+    features["building"] = "yes"
+    features["name"] = None
+    features["osmid"] = [f"overture_{index}" for index in features.index]
+    print(f"  Filled {fill_from_reference(features, gba_height_gdf, 'gba')} Overture heights from GBA.")
+    missing = features["final_height"].isna()
+    features.loc[missing, "final_height"] = defaults.get("yes", 4) * LEVEL_HEIGHT
+    features.loc[missing, "height_source"] = "default_generic"
+    features["levels"] = (features["final_height"] / LEVEL_HEIGHT).round().astype(int)
+    features["height"] = features["final_height"]
+    return ensure_export_columns(features)
+
+
+def merge_overture_gap(osm_gdf, overture_gdf, defaults, gba_height_gdf):
+    """Append only Overture geometries that do not intersect an OSM footprint."""
+    if overture_gdf.empty:
+        return osm_gdf
+    osm_metric = osm_gdf.to_crs(METRIC_CRS)
+    overture_metric = overture_gdf.to_crs(METRIC_CRS)
+    joined = gpd.sjoin(overture_metric, osm_metric[["geometry"]], how="left", predicate="intersects")
+    missing_indices = joined.loc[joined["index_right"].isna()].index.unique()
+    missing = overture_gdf.loc[overture_gdf.index.isin(missing_indices)].copy()
+    print(f"  Overture gap footprints: {len(missing)}")
+    if missing.empty:
+        return osm_gdf
+    return gpd.GeoDataFrame(
+        pd.concat([osm_gdf, prepare_overture_features(missing, defaults, gba_height_gdf)], ignore_index=True),
+        crs=osm_gdf.crs,
+    )
 
 
 def save_geojson(gdf, path):
-    """Save GeoDataFrame as GeoJSON."""
-    gdf.to_file(path, driver='GeoJSON')
+    gdf.to_file(path, driver="GeoJSON")
 
 
 def main():
     defaults = load_defaults(DEFAULTS_FILE)
-
-    print("Loading boundary...")
-    with open(INPUT_BOUNDARY, 'r') as f:
-        boundary_data = json.load(f)
-    boundary_geom = shape(boundary_data['features'][0]['geometry'])
-    minx, miny, maxx, maxy = boundary_geom.bounds
+    with open(INPUT_BOUNDARY, "r") as file:
+        boundary = shape(json.load(file)["features"][0]["geometry"])
+    minx, miny, maxx, maxy = boundary.bounds
     print(f"Boundary: [{minx:.4f}, {miny:.4f}] to [{maxx:.4f}, {maxy:.4f}]")
+    overture_full = load_overture_buildings(minx, miny, maxx, maxy)
+    gba_full = load_gba_height_reference(minx, miny, maxx, maxy)
+    print(f"Overture footprints in area: {len(overture_full)}")
+    print(f"GBA height references in area: {len(gba_full)}")
 
-    print("Loading fallback footprint parquet data...")
-    fallback_full = load_fallback_from_parquet(minx, miny, maxx, maxy)
-    print(f"Fallback buildings in area: {len(fallback_full)}")
-
-    cell_w = (maxx - minx) / GRID_COLS
-    cell_h = (maxy - miny) / GRID_ROWS
-    print(f"Grid: {GRID_ROWS}x{GRID_COLS}, Cell: ~{cell_w*111:.1f}km x ~{cell_h*111:.1f}km")
-
-    for subdir in ['fallback', 'osm_only', 'full_coverage']:
+    for subdir in ["fallback", "osm_only", "full_coverage"]:
         os.makedirs(os.path.join(OUTPUT_BASE, subdir), exist_ok=True)
+    cell_width = (maxx - minx) / GRID_COLS
+    cell_height = (maxy - miny) / GRID_ROWS
+    cells_to_run = selected_cells()
 
-    total_cells = GRID_ROWS * GRID_COLS
-    completed = 0
-    failed = 0
-
-    for r in range(GRID_ROWS):
-        for c in range(GRID_COLS):
-            cell_idx = r * GRID_COLS + c + 1
-            print(f"\n{'='*60}")
-            print(f"Cell [{r},{c}] ({cell_idx}/{total_cells})")
-            print(f"{'='*60}")
-
-            cx0 = minx + c * cell_w
-            cy0 = miny + r * cell_h
-            cx1 = cx0 + cell_w
-            cy1 = cy0 + cell_h
-            cell_polygon = box(cx0, cy0, cx1, cy1)
-
-            fallback_cell = fallback_full.cx[cx0:cx1, cy0:cy1].copy()
-            print(f"  Fallback footprints in cell: {len(fallback_cell)}")
-
-            all_exist = all(
-                os.path.exists(os.path.join(OUTPUT_BASE, sub, f'chunk_{r}_{c}.geojson'))
-                for sub in ['fallback', 'osm_only', 'full_coverage']
-            )
-            if all_exist:
-                print("  All outputs exist. Skipping.")
-                completed += 1
+    for row in range(GRID_ROWS):
+        for column in range(GRID_COLS):
+            if cells_to_run is not None and (row, column) not in cells_to_run:
                 continue
-
+            output_paths = [
+                os.path.join(OUTPUT_BASE, subdir, f"chunk_{row}_{column}.geojson")
+                for subdir in ["fallback", "osm_only", "full_coverage"]
+            ]
+            if not FORCE_REGENERATE and all(os.path.exists(path) for path in output_paths):
+                print(f"Cell [{row},{column}] already exists; skipping.")
+                continue
+            cell = box(
+                minx + column * cell_width,
+                miny + row * cell_height,
+                minx + (column + 1) * cell_width,
+                miny + (row + 1) * cell_height,
+            )
             try:
-                t0 = time.time()
-                gdf = fetch_osm_data(cell_polygon)
-                fetch_time = time.time() - t0
-                print(f"  OSM fetch took {fetch_time:.1f}s")
-
-                if gdf is None or gdf.empty:
-                    print("  No OSM data. Skipping.")
-                    if not fallback_cell.empty:
-                        fallback_cell_export = derive_fallback_height(fallback_cell)
-                        fallback_cell_export['osmid'] = [
-                            'overture_' + str(x) for x in range(len(fallback_cell_export))
-                        ]
-                        fallback_cell_export['building'] = 'yes'
-                        fallback_cell_export['name'] = None
-                        fallback_cell_export['min_height'] = 0
-                        fallback_cell_export['height'] = pd.to_numeric(
-                            fallback_cell_export['height'], errors='coerce'
-                        ).fillna(LEVEL_HEIGHT * 4)
-                        fallback_cell_export['levels'] = (
-                            fallback_cell_export['height'] / LEVEL_HEIGHT
-                        ).round().astype(int)
-                        for col in EXPORT_COLS:
-                            if col not in fallback_cell_export.columns:
-                                fallback_cell_export[col] = None
-                        fc_path = os.path.join(OUTPUT_BASE, 'full_coverage', f'chunk_{r}_{c}.geojson')
-                        save_geojson(fallback_cell_export[EXPORT_COLS], fc_path)
-                        print(
-                            f"  Saved full_coverage only "
-                            f"({len(fallback_cell_export)} fallback-source buildings)"
-                        )
-                    completed += 1
+                print(f"Cell [{row},{column}]")
+                osm = fetch_osm_data(cell)
+                if osm is None or osm.empty:
+                    print("  No OSM buildings available for this cell; skipping.")
                     continue
-
-                print("  --- Version 1: Fallback Height Enriched ---")
-                gdf_fallback = generate_output_gdf(
-                    gdf.copy(),
-                    defaults,
-                    use_fallback_height=True,
-                    fallback_gdf=fallback_cell
-                )
-                fallback_path = os.path.join(OUTPUT_BASE, 'fallback', f'chunk_{r}_{c}.geojson')
-                save_geojson(gdf_fallback, fallback_path)
-                print(f"  Saved fallback: {len(gdf_fallback)} features")
-
-                print("  --- Version 2: OSM Only ---")
-                gdf_osm = generate_output_gdf(
-                    gdf.copy(),
-                    defaults,
-                    use_fallback_height=False,
-                    fallback_gdf=None
-                )
-                osm_path = os.path.join(OUTPUT_BASE, 'osm_only', f'chunk_{r}_{c}.geojson')
-                save_geojson(gdf_osm, osm_path)
-                print(f"  Saved osm_only: {len(gdf_osm)} features")
-
-                print("  --- Version 3: Full Coverage ---")
-                gdf_v3 = gdf.copy()
-                gdf_v3 = clean_tags(gdf_v3)
-                gdf_v3 = impute_heights(
-                    gdf_v3,
-                    defaults,
-                    use_fallback_height=True,
-                    fallback_gdf=fallback_cell
-                )
-
-                gdf_v3['final_height'] = pd.to_numeric(gdf_v3['final_height'], errors='coerce').fillna(LEVEL_HEIGHT * 4)
-                gdf_v3['final_min_height'] = pd.to_numeric(gdf_v3['final_min_height'], errors='coerce').fillna(0)
-                gdf_v3['levels'] = (gdf_v3['final_height'] / LEVEL_HEIGHT).round().astype(int)
-                if 'height' in gdf_v3.columns:
-                    gdf_v3 = gdf_v3.rename(columns={'height': 'original_height_tag'})
-                if 'min_height' in gdf_v3.columns:
-                    gdf_v3 = gdf_v3.rename(columns={'min_height': 'original_min_height_tag'})
-                gdf_v3 = gdf_v3.rename(columns={'final_height': 'height', 'final_min_height': 'min_height'})
-                for col in EXPORT_COLS:
-                    if col not in gdf_v3.columns:
-                        gdf_v3[col] = None
-                gdf_v3_export = gdf_v3[EXPORT_COLS]
-
-                gdf_v3_full = merge_fallback_gap(gdf_v3_export, fallback_cell)
-
-                fc_path = os.path.join(OUTPUT_BASE, 'full_coverage', f'chunk_{r}_{c}.geojson')
-                save_geojson(gdf_v3_full, fc_path)
-                print(f"  Saved full_coverage: {len(gdf_v3_full)} features")
-
-                completed += 1
-            except Exception as e:
-                print(f"  FAILED: {e}")
+                overture_cell = overture_full.cx[cell.bounds[0]:cell.bounds[2], cell.bounds[1]:cell.bounds[3]].copy()
+                gba_cell = gba_full.cx[cell.bounds[0]:cell.bounds[2], cell.bounds[1]:cell.bounds[3]].copy()
+                osm_only = export_osm_features(osm, defaults, None, gba_cell)
+                fallback = export_osm_features(osm, defaults, overture_cell, gba_cell)
+                full_coverage = merge_overture_gap(fallback, overture_cell, defaults, gba_cell)
+                save_geojson(fallback, output_paths[0])
+                save_geojson(osm_only, output_paths[1])
+                save_geojson(full_coverage, output_paths[2])
+            except Exception as error:
+                print(f"  FAILED: {error}")
                 traceback.print_exc()
-                failed += 1
-
             time.sleep(2)
-
-    print(f"\n{'='*60}")
-    print(f"DONE! Completed: {completed}, Failed: {failed}")
-    print(f"Output: {OUTPUT_BASE}")
-    print(f"{'='*60}")
-
-
-def load_fallback_from_parquet(minx, miny, maxx, maxy):
-    """Load fallback buildings from parquet, filtered to bounding box."""
-    if not os.path.exists(FALLBACK_PARQUET):
-        print(f"Fallback parquet not found at {FALLBACK_PARQUET}")
-        return gpd.GeoDataFrame()
-
-    filtered_gdfs = []
-    parquet_file = pq.ParquetFile(FALLBACK_PARQUET)
-
-    for batch in parquet_file.iter_batches(batch_size=50000):
-        df_batch = batch.to_pandas()
-
-        if 'geometry' not in df_batch.columns:
-            continue
-
-        if isinstance(df_batch['geometry'].iloc[0], bytes):
-            gdf_batch = gpd.GeoDataFrame(
-                df_batch,
-                geometry=gpd.GeoSeries.from_wkb(df_batch['geometry']),
-                crs="EPSG:4326"
-            )
-        else:
-            gdf_batch = gpd.GeoDataFrame(
-                df_batch,
-                geometry=gpd.GeoSeries.from_wkt(df_batch['geometry']),
-                crs="EPSG:4326"
-            )
-
-        gdf_filtered = gdf_batch.cx[minx:maxx, miny:maxy]
-        if not gdf_filtered.empty:
-            filtered_gdfs.append(gdf_filtered)
-
-    if filtered_gdfs:
-        result = gpd.GeoDataFrame(pd.concat(filtered_gdfs, ignore_index=True), crs="EPSG:4326")
-        return derive_fallback_height(result)
-    return gpd.GeoDataFrame()
 
 
 if __name__ == "__main__":

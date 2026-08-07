@@ -24,6 +24,14 @@ venv.bak/
 # Local extraction caches
 cache/
 
+# Global Building Atlas download and Hanoi-only height cache. Both are generated
+# locally; the cache is used only to enrich height attributes, never footprints.
+cache/e105_n25_e110_n20.parquet
+data/inputs/gba_hanoi_height_reference.parquet
+
+# Local baseline extracted from Git for the before/after MapLibre comparison.
+preview/
+
 # Note: The data folder is intentionally NOT ignored because 
 # the purpose of this repository is to publish the data.
 # However, if using GitHub, consider Git LFS for large files in data/

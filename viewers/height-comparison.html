@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hanoi LOD1 Height Comparison</title>
+  <script src="https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.js"></script>
+  <link href="https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.css" rel="stylesheet">
+  <style>
+    :root {
+      --ink: #19251f;
+      --paper: #f5f1e8;
+      --line: #c7d1c4;
+      --before: #b66e32;
+      --after: #0a796b;
+      --shadow: 0 12px 30px rgba(28, 45, 35, .16);
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper); font-family: Georgia, 'Times New Roman', serif; }
+    header { min-height: 122px; padding: 23px clamp(18px, 4vw, 60px); display: flex; align-items: end; justify-content: space-between; gap: 24px; background: linear-gradient(115deg, #d5e6d5, #f6edd9 55%, #e6c59b); border-bottom: 1px solid var(--line); }
+    h1 { margin: 0; font-size: clamp(27px, 4vw, 48px); letter-spacing: -.04em; line-height: .9; }
+    .eyebrow { margin: 0 0 10px; color: #476451; font: 700 12px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; text-transform: uppercase; }
+    .header-note { max-width: 350px; margin: 0; color: #405348; font-size: 14px; line-height: 1.4; }
+    .toolbar { padding: 14px clamp(18px, 4vw, 60px); display: flex; gap: 14px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.48); }
+    label { font: 700 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; }
+    select, button { min-height: 38px; border: 1px solid #9bad9e; border-radius: 0; background: #fffdf8; color: var(--ink); padding: 7px 10px; font: 14px Georgia, serif; }
+    button { cursor: pointer; background: var(--ink); color: #fffdf8; }
+    button:hover { background: #30483a; }
+    #status { margin-left: auto; color: #567060; font: 13px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .maps { display: grid; grid-template-columns: 1fr 1fr; min-height: calc(100vh - 176px); }
+    .panel { position: relative; min-height: 560px; border-right: 1px solid var(--line); }
+    .panel:last-child { border-right: 0; }
+    .map { position: absolute; inset: 0; }
+    .label { position: absolute; z-index: 2; top: 18px; left: 18px; padding: 10px 12px; color: #fffdf8; box-shadow: var(--shadow); font: 700 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase; }
+    .before .label { background: var(--before); }
+    .after .label { background: var(--after); }
+    .metrics { position: absolute; z-index: 2; bottom: 18px; left: 18px; max-width: calc(100% - 36px); padding: 11px 12px; border-left: 4px solid currentColor; background: rgba(255,253,248,.92); box-shadow: var(--shadow); color: var(--ink); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .before .metrics { color: var(--before); }
+    .after .metrics { color: var(--after); }
+    .metrics span { color: var(--ink); }
+    .maplibregl-popup-content { max-width: 290px; padding: 13px; color: var(--ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .popup-title { margin-bottom: 7px; font: 700 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; }
+    .delta-positive { color: #0a796b; font-weight: 700; }
+    .delta-negative { color: #a33d24; font-weight: 700; }
+    @media (max-width: 760px) { header { align-items: start; flex-direction: column; } #status { margin-left: 0; } .maps { grid-template-columns: 1fr; } .panel { min-height: 48vh; border-right: 0; border-bottom: 1px solid var(--line); } }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div>
+      <p class="eyebrow">Hanoi Lod1 / Height Rebuild</p>
+      <h1>Before / After</h1>
+    </div>
+    <p class="header-note">Both cameras move together. The left map is the pre-GBA snapshot; the right map is rebuilt with GBA as height-only enrichment.</p>
+  </header>
+  <div class="toolbar">
+    <label for="cell">Grid cell</label>
+    <select id="cell"></select>
+    <label for="basemap">Background</label>
+    <select id="basemap"><option value="map">Carto map</option><option value="satellite">Satellite imagery</option></select>
+    <button id="reset">Reset camera</button>
+    <span id="coordinates" title="Latitude, longitude. Ready for Google Maps">21.018000, 105.822000</span>
+    <button id="copy-coordinates" title="Copy latitude, longitude for Google Maps">Copy coords</button>
+    <span id="status">Loading comparison…</span>
+  </div>
+  <main class="maps">
+    <section class="panel before"><div class="label">Before: defaults + noise</div><div id="before-map" class="map"></div><div id="before-metrics" class="metrics"></div></section>
+    <section class="panel after"><div class="label">After: GBA height reference</div><div id="after-map" class="map"></div><div id="after-metrics" class="metrics"></div></section>
+  </main>
+
+  <script>
+    const BEFORE_BASE = '../preview/pre_gba_full_coverage';
+    const AFTER_BASE = '../data/legacy_viewer_data/full_coverage';
+    const CENTER = [105.822, 21.018];
+    const START_CAMERA = { center: CENTER, zoom: 14, pitch: 58, bearing: -24 };
+    const STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
+    const cells = Array.from({ length: 25 }, (_, index) => [Math.floor(index / 5), index % 5]);
+    const cellSelect = document.getElementById('cell');
+    const basemapSelect = document.getElementById('basemap');
+    const coordinates = document.getElementById('coordinates');
+    const status = document.getElementById('status');
+    let syncing = false;
+    let beforeById = new Map();
+
+    cells.forEach(([row, column]) => {
+      const option = new Option(`Cell ${row}, ${column}`, `${row},${column}`);
+      cellSelect.add(option);
+    });
+    cellSelect.value = '2,2';
+
+    function makeMap(container) {
+      return new maplibregl.Map({ container, style: STYLE, ...START_CAMERA, antialias: true });
+    }
+
+    const beforeMap = makeMap('before-map');
+    const afterMap = makeMap('after-map');
+
+    function updateCoordinates(map) {
+      const center = map.getCenter();
+      coordinates.textContent = `${center.lat.toFixed(6)}, ${center.lng.toFixed(6)}`;
+    }
+
+    function sync(source, target) {
+      source.on('move', () => {
+        if (syncing) return;
+        syncing = true;
+        target.jumpTo({ center: source.getCenter(), zoom: source.getZoom(), bearing: source.getBearing(), pitch: source.getPitch() });
+        syncing = false;
+      });
+    }
+    sync(beforeMap, afterMap);
+    sync(afterMap, beforeMap);
+
+    function heightColor() {
+      return ['interpolate', ['linear'], ['coalesce', ['get', 'height'], 0], 0, '#8ab4c5', 9, '#d6d77f', 18, '#ec9a57', 35, '#b84d3a', 75, '#592d3b'];
+    }
+
+    function installLayer(map, sourceId) {
+      if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+      if (map.getSource(sourceId)) map.removeSource(sourceId);
+      map.addSource(sourceId, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({ id: sourceId, type: 'fill-extrusion', source: sourceId, paint: {
+        'fill-extrusion-color': heightColor(),
+        'fill-extrusion-height': ['coalesce', ['get', 'height'], 0],
+        'fill-extrusion-base': ['coalesce', ['get', 'min_height'], 0],
+        'fill-extrusion-opacity': .88
+      }});
+      map.addLayer({ id: `${sourceId}-outline`, type: 'line', source: sourceId, paint: { 'line-color': '#33443a', 'line-width': .35, 'line-opacity': .5 } });
+    }
+
+    function installSatellite(map) {
+      const firstNonBackgroundLayer = map.getStyle().layers.find(layer => layer.type !== 'background').id;
+      map.addSource('satellite-imagery', {
+        type: 'raster',
+        tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+        tileSize: 256,
+        attribution: 'Tiles © Esri'
+      });
+      map.addLayer({ id: 'satellite-imagery', type: 'raster', source: 'satellite-imagery', layout: { visibility: 'none' } }, firstNonBackgroundLayer);
+    }
+
+    function setBasemap(mode) {
+      [beforeMap, afterMap].forEach(map => map.setLayoutProperty('satellite-imagery', 'visibility', mode === 'satellite' ? 'visible' : 'none'));
+    }
+
+    function setData(map, sourceId, data) {
+      map.getSource(sourceId).setData(data);
+    }
+
+    function metricHtml(data, isAfter) {
+      const heights = data.features.map(feature => Number(feature.properties.height)).filter(Number.isFinite);
+      const average = heights.reduce((total, value) => total + value, 0) / heights.length;
+      const sources = isAfter ? data.features.reduce((counts, feature) => {
+        const key = feature.properties.height_source || 'unknown'; counts[key] = (counts[key] || 0) + 1; return counts;
+      }, {}) : null;
+      const sourceText = sources ? `<br><span>GBA:</span> ${Number(sources.gba || 0).toLocaleString()} · <span>default:</span> ${Number((sources.default_generic || 0) + (sources.default_type || 0)).toLocaleString()}` : '';
+      return `<span>features:</span> ${data.features.length.toLocaleString()}<br><span>mean height:</span> ${average.toFixed(1)} m${sourceText}`;
+    }
+
+    async function fetchCell(base, cell) {
+      const response = await fetch(`${base}/chunk_${cell[0]}_${cell[1]}.geojson`);
+      if (!response.ok) throw new Error(`Could not load ${response.url}`);
+      return response.json();
+    }
+
+    function boundsFor(features) {
+      const bounds = new maplibregl.LngLatBounds();
+      const visit = coordinates => {
+        if (typeof coordinates[0] === 'number') { bounds.extend(coordinates); return; }
+        coordinates.forEach(visit);
+      };
+      features.forEach(feature => visit(feature.geometry.coordinates));
+      return bounds;
+    }
+
+    function showPopup(map, feature, after) {
+      const properties = feature.properties;
+      const current = Number(properties.height);
+      const before = beforeById.get(String(properties.osmid));
+      const delta = after && before ? current - Number(before.properties.height) : null;
+      const deltaHtml = delta === null ? '' : `<br>change: <span class="${delta >= 0 ? 'delta-positive' : 'delta-negative'}">${delta >= 0 ? '+' : ''}${delta.toFixed(1)} m</span>`;
+      const sourceHtml = after ? `<br>source: <b>${properties.height_source || 'unknown'}</b>` : '';
+      new maplibregl.Popup().setLngLat(feature.lngLat).setHTML(`<div class="popup-title">${after ? 'Rebuilt' : 'Previous'} building</div>ID: ${properties.osmid}<br>height: <b>${current.toFixed(1)} m</b>${sourceHtml}${deltaHtml}`).addTo(map);
+    }
+
+    function installInteraction(map, sourceId, after) {
+      map.on('mouseenter', sourceId, () => map.getCanvas().style.cursor = 'pointer');
+      map.on('mouseleave', sourceId, () => map.getCanvas().style.cursor = '');
+      map.on('click', sourceId, event => showPopup(map, { ...event.features[0], lngLat: event.lngLat }, after));
+    }
+
+    async function loadCell() {
+      const cell = cellSelect.value.split(',').map(Number);
+      status.textContent = `Loading cell ${cell.join(', ')}…`;
+      try {
+        const [before, after] = await Promise.all([fetchCell(BEFORE_BASE, cell), fetchCell(AFTER_BASE, cell)]);
+        beforeById = new Map(before.features.map(feature => [String(feature.properties.osmid), feature]));
+        setData(beforeMap, 'before-buildings', before);
+        setData(afterMap, 'after-buildings', after);
+        document.getElementById('before-metrics').innerHTML = metricHtml(before, false);
+        document.getElementById('after-metrics').innerHTML = metricHtml(after, true);
+        const bounds = boundsFor(after.features);
+        const camera = { center: bounds.getCenter(), zoom: 15, pitch: 58, bearing: -24 };
+        beforeMap.jumpTo(camera);
+        afterMap.jumpTo(camera);
+        status.textContent = `Cell ${cell.join(', ')} ready`;
+      } catch (error) {
+        console.error(error);
+        status.textContent = 'Could not load baseline. Run the preview setup command in README.';
+      }
+    }
+
+    Promise.all([new Promise(resolve => beforeMap.on('load', resolve)), new Promise(resolve => afterMap.on('load', resolve))]).then(() => {
+      installSatellite(beforeMap); installSatellite(afterMap);
+      installLayer(beforeMap, 'before-buildings'); installLayer(afterMap, 'after-buildings');
+      installInteraction(beforeMap, 'before-buildings', false); installInteraction(afterMap, 'after-buildings', true);
+      updateCoordinates(beforeMap);
+      loadCell();
+    });
+    cellSelect.addEventListener('change', loadCell);
+    basemapSelect.addEventListener('change', event => setBasemap(event.target.value));
+    document.getElementById('reset').addEventListener('click', () => { beforeMap.jumpTo(START_CAMERA); afterMap.jumpTo(START_CAMERA); });
+    document.getElementById('copy-coordinates').addEventListener('click', async event => {
+      await navigator.clipboard.writeText(coordinates.textContent);
+      event.currentTarget.textContent = 'Copied';
+      window.setTimeout(() => event.currentTarget.textContent = 'Copy coords', 1200);
+    });
+    beforeMap.on('move', () => updateCoordinates(beforeMap));
+    afterMap.on('move', () => updateCoordinates(afterMap));
+  </script>
+</body>
+</html>
